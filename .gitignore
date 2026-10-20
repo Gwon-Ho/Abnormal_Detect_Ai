@@ -1,0 +1,34 @@
+# ── 대용량 데이터·산출물 (git 밖에서 관리) ──
+dataset/
+test_video/
+results/
+logs/
+scratch/
+
+# ── 영상·모델 가중치·압축파일 (어느 폴더에 있든 제외) ──
+*.mp4
+*.avi
+*.mkv
+*.mov
+*.h264
+*.dav
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.safetensors
+*.npy
+*.npz
+*.pkl
+*.faiss
+*.zip
+
+# ── Python ──
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# ── Office 잠금 파일 ──
+~$*
