@@ -121,20 +121,36 @@ def resolve_args():
 
 
 def zone_label(mk):
-    """마킹의 zone 집합을 CSV/화면용 문자열로."""
-    return ",".join(z for z in ZONE_ORDER if z in mk["zones"])
+    """마킹의 zone 집합을 CSV/화면용 문자열로.
+
+    ZONE_ORDER 밖의 값(예: Excel로 적은 '폐기')도 지우지 않고 뒤에 붙인다. 자동저장은 파일 전체를
+    다시 쓰므로, 여기서 빠지면 사람이 남긴 표시가 사라진다(12·eval은 zone으로 이상/제외를 판정).
+    """
+    known = [z for z in ZONE_ORDER if z in mk["zones"]]
+    return ",".join(known + sorted(mk["zones"] - set(ZONE_ORDER)))
 
 
-def load_existing(out_csv):
-    """이미 만들어둔 CSV가 있으면 이어서 작업할 수 있게 읽어온다."""
+def load_existing(out_csv, fps):
+    """이미 만들어둔 CSV가 있으면 이어서 작업할 수 있게 읽어온다.
+
+    시각은 frame_idx(정수)를 우선 사용한다. Excel로 고친 CSV는 timestamp_hms의 '시(hour)'가
+    빠지지만(예: 01:10.6) 정수 컬럼은 그대로다(12_add_session_data.py와 같은 방식).
+    frame_idx 컬럼이 없던 옛 CSV(cut_events.csv 등)는 timestamp_hms에서 계산한다.
+    """
     if not os.path.exists(out_csv):
         return []
     marks = []
     with open(out_csv, encoding="utf-8-sig") as f:
         for row in csv.DictReader(f):
-            if not row.get("timestamp_hms"):
+            if str(row.get("frame_idx") or "").strip():
+                frame_idx = int(row["frame_idx"])
+                sec = frame_idx / fps
+            elif row.get("timestamp_hms"):
+                h, m, s = row["timestamp_hms"].strip().split(":")
+                sec = int(h) * 3600 + int(m) * 60 + float(s)
+                frame_idx = round(sec * fps)
+            else:
                 continue
-            h, m, s = row["timestamp_hms"].strip().split(":")
             zones = {z.strip() for z in (row.get("zone") or "").split(",") if z.strip()}
             # 옛 B_cut_center/C_outlet 라벨은 2-zone 체계의 BC_detect로 접는다.
             if zones & LEGACY_ABNORMAL_ZONES:
@@ -142,13 +158,9 @@ def load_existing(out_csv):
             flagged = str(row.get("is_abnormal", "")).strip().lower() in ("1", "true", "y", "yes")
             if flagged and not zones:
                 # zone 없이 이상으로만 기록된 옛 CSV. 어느 zone인지 모르므로 다시 지정해야 한다.
-                print(f"  주의: {row['timestamp_hms']} 는 zone 없이 이상으로 기록돼 있습니다. "
+                print(f"  주의: {sec_to_hms(sec)} 는 zone 없이 이상으로 기록돼 있습니다. "
                       f"ABNORMAL 버튼으로 다시 지정해 주세요.")
-            marks.append({
-                "sec": int(h) * 3600 + int(m) * 60 + float(s),
-                "frame_idx": int(row.get("frame_idx") or 0),
-                "zones": zones,
-            })
+            marks.append({"sec": sec, "frame_idx": frame_idx, "zones": zones})
     marks.sort(key=lambda x: x["sec"])
     return marks
 
@@ -256,12 +268,8 @@ def main():
         shape = f"회전 {rot[2]:+.1f}도" if rot else "축 정렬"
         print(f"  {letter} {zone:15} {shape}")
 
-    marks = load_existing(out_csv)
+    marks = load_existing(out_csv, fps)
     if marks:
-        # frame_idx 컬럼이 없던 옛 CSV(cut_events.csv 등)는 시각에서 되계산한다.
-        for mk in marks:
-            if not mk["frame_idx"]:
-                mk["frame_idx"] = round(mk["sec"] * fps)
         print(f"기존 CSV에서 {len(marks)}개 이벤트를 읽어 이어서 작업합니다.")
         for i, mk in enumerate(marks, start=1):
             state = f"이상 [{zone_label(mk)}]" if mk["zones"] else "정상"

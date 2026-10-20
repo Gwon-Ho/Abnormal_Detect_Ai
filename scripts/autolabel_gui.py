@@ -38,11 +38,15 @@ def csv_path_for(video_path):
     return str(LABELS_DIR / f"cut_events_{stem}_auto.csv")
 
 
-def load_times(csv_file):
+def load_times(csv_file, fps):
+    """라벨 시각(초) 목록. frame_idx(정수)를 우선 사용 — Excel로 고친 CSV는 timestamp_hms의
+    '시(hour)'가 빠지지만(예: 01:10.6) 정수 컬럼은 그대로다(12_add_session_data.py와 같은 방식)."""
     times = []
     with open(csv_file, encoding="utf-8-sig") as f:
         for r in csv.DictReader(f):
-            if r.get("timestamp_hms"):
+            if str(r.get("frame_idx") or "").strip():
+                times.append(int(r["frame_idx"]) / fps)
+            elif r.get("timestamp_hms"):
                 times.append(AL.hms(r["timestamp_hms"]))
     return sorted(times)
 
@@ -308,7 +312,10 @@ class MainWindow(QWidget):
         self.play(video, csv_file)
 
     def play(self, video, csv_file):
-        times = load_times(csv_file)
+        cap = cv2.VideoCapture(video)
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        cap.release()
+        times = load_times(csv_file, fps)
         if not times:
             QMessageBox.information(self, "라벨 없음", "CSV에 라벨이 없습니다.")
             return
