@@ -9,6 +9,10 @@ auto_label.py는 영상 전체를 매 프레임 디코딩해 1,500시간 분량�
 믿을 수 없기 때문이다. 각 키프레임 앞의 HEVC VPS(00 00 01 40 01)를 세면 키프레임 순서와 정확히 맞는다
 (2026-11-23, 4개 파일에서 개수 차이 0).
 
+아크는 BC 영역과 화면 전체를 함께 본다(screen_cctv.frame_arc). 카메라가 컬러↔흑백(야간) 모드를 바꾸는 순간
+화면 전체가 하얗게 날아가 BC만 보면 아크로 오인했고, 그 자리에 엉뚱한 완료 이벤트가 생겼다(2026-12-02).
+BC 밖도 같이 밝으면 아크에서 빼고, 흑백 모드가 낀 이벤트는 note에 '검토요망(흑백모드)'로 표시한다.
+
 출력(<--out>, 기본 <영상 폴더>/라벨링):
   images/<영상 이름>/<영상 이름>_ev0001.jpg   완료 프레임(원본 해상도 전체 화면)
   csv/<영상 이름>.csv                         파일별 이벤트(12·eval과 같은 frame_idx·zone 열 포함)
@@ -35,7 +39,7 @@ import numpy as np
 
 import auto_label as AL
 import screen_cctv as S
-from zone_utils import crop_zone, load_zone_rotated
+from zone_utils import load_zone_rotated
 
 FPS = 20.0                 # 녹화기 원본(D01 카메라) 프레임률
 WIN_PRE_KF = 1             # 마지막 아크 키프레임보다 이만큼 앞 키프레임부터 디코딩
@@ -44,6 +48,9 @@ SMALL_W, SMALL_H = 640, 480
 VPS = b"\x00\x00\x01\x40\x01"
 PACK = b"\x00\x00\x01\xba"
 CACHE_NAME = "_label_cache.json"
+# 판정 방식이 바뀌면 올린다. 캐시에 다른 버전으로 기록된 파일은 다시 처리한다.
+# 2: 화면 전체 노출 현상(흑백 전환) 거르기 + 흑백 모드 표시
+LABEL_VER = 2
 
 
 PES_VIDEO = b"\x00\x00\x01\xe0"
@@ -136,7 +143,7 @@ def torch_setup():
 
 
 def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
-    """offset(바이트)의 키프레임부터 n_frames를 디코딩해 프레임별 아크%·움직임·토치 매칭을 돌려준다.
+    """offset(바이트)의 키프레임부터 n_frames를 디코딩해 프레임별 아크%·움직임·토치 매칭·흑백 여부를 돌려준다.
     한 번의 디코딩으로 축소 화면(640×480)과 토치 탐색 영역(원본 해상도)을 위아래로 붙여 받는다."""
     ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-threads", "2",
           "-skip_initial_bytes", str(offset), "-i", str(path), "-frames:v", str(n_frames)]
@@ -152,16 +159,16 @@ def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
     cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     size = SMALL_W * rows * 3
-    arc, motion, torch, prev = [], [], [], None
+    arc, motion, torch, bw, prev = [], [], [], [], None
     while True:
         buf = p.stdout.read(size)
         if len(buf) < size:
             break
         img = np.frombuffer(buf, np.uint8).reshape(rows, SMALL_W, 3)
         frame = img[:SMALL_H]
-        g = cv2.resize(cv2.cvtColor(crop_zone(frame, AL.TARGET_ZONE, rotated=zone_rot), cv2.COLOR_BGR2GRAY),
-                       (160, 160))
-        arc.append(float(np.mean(g > AL.ARC_THR)) * 100.0)
+        a, is_bw, g = S.frame_arc(frame, zone_rot, (160, 160))   # 화면 전체 노출 현상은 아크 0
+        arc.append(a)
+        bw.append(is_bw)
         motion.append(0.0 if prev is None else float(np.mean(cv2.absdiff(g, prev))))
         prev = g
         if tmpl is not None:
@@ -169,7 +176,7 @@ def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
             torch.append(float(cv2.matchTemplate(reg, tmpl, cv2.TM_CCOEFF_NORMED).max()))
     p.wait()
     sm = lambda a: AL.smooth(np.array(a), AL.SMOOTH)       # noqa: E731  auto_label과 같은 평활
-    return sm(arc), sm(motion), (sm(torch) if tmpl is not None else None)
+    return sm(arc), sm(motion), (sm(torch) if tmpl is not None else None), np.array(bw, bool)
 
 
 def save_frame(path, offset, index, out_jpg):
@@ -206,7 +213,7 @@ def label_file(path, stem, out_dir, zone_rot, torch_cfg):
         if offs[ws] is None:
             continue
         n = int(round((kf[i1][0] - kf[ws][0] + WIN_POST_S) * FPS))
-        arc, motion, torch = decode_window(path, offs[ws], n, torch_cfg, zone_rot)
+        arc, motion, torch, bw = decode_window(path, offs[ws], n, torch_cfg, zone_rot)
         if len(arc) == 0:
             continue
         on = np.nonzero(arc >= AL.ARC_OFF)[0]
@@ -229,6 +236,7 @@ def label_file(path, stem, out_dir, zone_rot, torch_cfg):
         arc_dur = kf[i1][0] - kf[i0][0] + S.KF_NOMINAL_S
         events.append({"event_id": ev_id, "t_s": round(t_file, 2), "frame_idx": int(round(t_file * FPS)),
                        "arc_dur_s": round(arc_dur, 1), "method": method,
+                       "bw": bool(bw[:k + 1].any()),     # 마지막 아크~완료 프레임 사이에 흑백 모드가 끼었는지
                        "image": str(jpg.relative_to(out_dir)) if ok else ""})
     return {"events": events, "blocks": len(blocks), "merged": merged, "keyframes": len(kf)}
 
@@ -258,8 +266,12 @@ def main():
     torch_cfg = torch_setup()
 
     files = sorted(p for p in folder.rglob("*.mp4") if p.is_file() and out_dir not in p.parents)
-    todo = [(p, str(p.relative_to(folder)), p.stat().st_size) for p in files
-            if cache.get(str(p.relative_to(folder)), {}).get("size") != p.stat().st_size]
+    todo = []
+    for p in files:
+        key, size = str(p.relative_to(folder)), p.stat().st_size
+        c = cache.get(key, {})
+        if c.get("size") != size or c.get("ver") != LABEL_VER:
+            todo.append((p, key, size))
     print(f"영상 {len(files)}개 중 처리할 파일 {len(todo)}개, 동시 {args.workers}개", flush=True)
 
     lock, space = threading.Lock(), threading.Condition()
@@ -275,6 +287,7 @@ def main():
         try:
             res = label_file(src, Path(key).stem, out_dir, zone_rot, torch_cfg)
             res["size"] = size
+            res["ver"] = LABEL_VER
             with lock:
                 n_done[0] += 1
                 cache[key] = res
@@ -309,8 +322,8 @@ def main():
     rep = folder / "선별결과.csv"
     if rep.exists():
         with open(rep, encoding="utf-8-sig") as f:
-            for r in csv.DictReader(f):
-                starts[r["파일"]] = r.get("조각시작", "")
+            for r in csv.DictReader(f):              # 보고서는 Windows 경로(\)라 / 로 맞춰 둔다
+                starts[r["파일"].replace("\\", "/")] = r.get("조각시작", "")
     from datetime import datetime, timedelta
     # review_frames.py의 검토 결과를 반영한다. 이상 → zone=BC_detect, 폐기 → zone=폐기 (12·eval과 같은 규칙).
     review, review_loc = {}, {}
@@ -324,7 +337,7 @@ def main():
     (out_dir / "csv").mkdir(exist_ok=True)
     for key in sorted(cache):
         stem = Path(key).stem
-        st = starts.get(key)
+        st = starts.get(key.replace("\\", "/"))
         st_dt = datetime.strptime(st, "%Y-%m-%d %H:%M:%S") if st else None
         rows = []
         for ev in cache[key]["events"]:
@@ -334,7 +347,8 @@ def main():
                          "zone": {"이상": "BC_detect", "폐기": "폐기"}.get(verdict, ""),
                          "검토": verdict or "미검토", "이상위치": review_loc.get(ev["image"], ""),
                          "arc_dur_s": ev["arc_dur_s"], "method": ev["method"],
-                         "note": "검토요망(짧은아크)" if ev["arc_dur_s"] < AL.SHORT_ARC_S else "",
+                         "note": "; ".join(n for n, on in (("검토요망(짧은아크)", ev["arc_dur_s"] < AL.SHORT_ARC_S),
+                                                          ("검토요망(흑백모드)", ev.get("bw", False))) if on),
                          "녹화기시각": (st_dt + timedelta(seconds=ev["t_s"])).strftime("%Y-%m-%d %H:%M:%S")
                          if st_dt else "", "image": ev["image"]})
         with open(out_dir / "csv" / f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as f:

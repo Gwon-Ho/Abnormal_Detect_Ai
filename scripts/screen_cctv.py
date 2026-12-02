@@ -30,16 +30,24 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+from functools import lru_cache
 from pathlib import Path
 
 import cv2
 import imageio_ffmpeg
 import numpy as np
-from zone_utils import crop_zone, load_zone_rotated
+from zone_utils import crop_zone, load_zone_polygon, load_zone_rotated
 
 TARGET_ZONE = "BC_detect"
 ARC_THR = 250          # 초고휘도(아크) 픽셀 문턱 — auto_label.py와 같은 기준
 ARC_ON = 3.0           # 키프레임의 BC 영역 아크 비율(%)이 이 이상이면 절단 중
+# 화면 전체 노출 현상 거르기. 카메라가 컬러↔흑백(야간) 모드를 바꾸는 순간 화면 전체가 1~2프레임 하얗게
+# 날아가 BC 아크%가 97%까지 튄다(새벽 영상, 2026-12-02 확인). 실제 아크는 밝은 점이 BC 안에 몰려
+# 'BC 밖 아크% / BC 아크%'가 작다: NAS 4구간 실측 최대 0.39(아크 시작 번쩍임 포함), 흑백 전환 순간은 2~8.
+# 이 비율이 GLOBAL_RATIO 이상이면 아크가 아니라 노출 현상으로 보고 아크 0으로 둔다.
+GLOBAL_RATIO = 1.0
+# 흑백(야간) 모드 판별: 화면 평균 채도(HSV S). 실측 컬러 70~140, 흑백 2~4.
+BW_SAT = 15.0
 FRAME_W, FRAME_H = 640, 480
 BLOCK_GAP_S = 6.0      # 아크 키프레임 사이가 이 이하면 같은 절단 블록
 SEG_GAP_S = 300.0      # 절단 블록 사이가 이 이하면 같은 가동 구간(자재 교체·대기 포함)
@@ -65,6 +73,33 @@ def ps_offset(path):
         head = f.read(8 * 1024 * 1024)
     i = head.find(b"\x00\x00\x01\xba")
     return i if i > 64 else 0
+
+
+@lru_cache(maxsize=4)
+def _outside_mask(w, h):
+    """w×h 프레임에서 BC 영역 밖이면 True인 마스크."""
+    m = np.zeros((h, w), np.uint8)
+    cv2.fillPoly(m, [load_zone_polygon(TARGET_ZONE, w, h)], 1)
+    return m == 0
+
+
+def frame_arc(frame, zone_rot, bc_size=None):
+    """프레임 하나의 (BC 아크 %, 흑백 모드 여부, BC 영역 회색 이미지).
+    BC 밖도 같은 비율 이상으로 밝으면 화면 전체 노출 현상(흑백 전환 등)이라 아크 0으로 돌려준다.
+    bc_size를 주면 BC 영역을 그 크기로 줄여 잰다(label_cctv·auto_label은 160×160)."""
+    g = cv2.cvtColor(crop_zone(frame, TARGET_ZONE, rotated=zone_rot), cv2.COLOR_BGR2GRAY)
+    if bc_size:
+        g = cv2.resize(g, bc_size)
+    arc = float(np.mean(g > ARC_THR)) * 100.0
+    if arc > 0:
+        h, w = frame.shape[:2]
+        full = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        outside = float(np.mean(full[_outside_mask(w, h)] > ARC_THR)) * 100.0
+        if outside >= GLOBAL_RATIO * arc:
+            arc = 0.0
+    small = frame[::4, ::4]                     # 채도는 화면 전체 평균이라 1/4로 줄여 재도 같다
+    bw = float(cv2.cvtColor(small, cv2.COLOR_BGR2HSV)[..., 1].mean()) < BW_SAT
+    return arc, bw, g
 
 
 def keyframe_arc(path, zone_rot, raw_pts=False):
@@ -96,8 +131,7 @@ def keyframe_arc(path, zone_rot, raw_pts=False):
         if len(buf) < size:
             break
         frame = np.frombuffer(buf, np.uint8).reshape(FRAME_H, FRAME_W, 3)
-        g = cv2.cvtColor(crop_zone(frame, TARGET_ZONE, rotated=zone_rot), cv2.COLOR_BGR2GRAY)
-        arc.append(float(np.mean(g > ARC_THR)) * 100.0)
+        arc.append(frame_arc(frame, zone_rot)[0])   # 화면 전체 노출 현상은 0
     p.wait()
     th.join()
     n = min(len(pts), len(arc))
