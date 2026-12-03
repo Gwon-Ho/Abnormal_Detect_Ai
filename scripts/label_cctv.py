@@ -43,14 +43,15 @@ from zone_utils import load_zone_rotated
 
 FPS = 20.0                 # 녹화기 원본(D01 카메라) 프레임률
 WIN_PRE_KF = 1             # 마지막 아크 키프레임보다 이만큼 앞 키프레임부터 디코딩
-WIN_POST_S = 15.0          # 마지막 아크 키프레임 뒤로 이만큼 디코딩(아크 끝 + 완료 탐색 12초를 덮음)
+WIN_POST_S = 25.0          # 마지막 아크 키프레임 뒤로 이만큼 디코딩(아크 끝 + 완료 탐색 AL.COMPLETION_SEARCH_S를 덮음)
 SMALL_W, SMALL_H = 640, 480
 VPS = b"\x00\x00\x01\x40\x01"
 PACK = b"\x00\x00\x01\xba"
 CACHE_NAME = "_label_cache.json"
 # 판정 방식이 바뀌면 올린다. 캐시에 다른 버전으로 기록된 파일은 다시 처리한다.
 # 2: 화면 전체 노출 현상(흑백 전환) 거르기 + 흑백 모드 표시
-LABEL_VER = 2
+# 3: 토치 본체만 자른 템플릿 + 흐림 비교(AL.torch_match), 완료 탐색 12→20초
+LABEL_VER = 3
 
 
 PES_VIDEO = b"\x00\x00\x01\xe0"
@@ -173,7 +174,7 @@ def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
         prev = g
         if tmpl is not None:
             reg = cv2.cvtColor(img[SMALL_H:, :w0], cv2.COLOR_BGR2GRAY)
-            torch.append(float(cv2.matchTemplate(reg, tmpl, cv2.TM_CCOEFF_NORMED).max()))
+            torch.append(AL.torch_match(reg, tmpl))
     p.wait()
     sm = lambda a: AL.smooth(np.array(a), AL.SMOOTH)       # noqa: E731  auto_label과 같은 평활
     return sm(arc), sm(motion), (sm(torch) if tmpl is not None else None), np.array(bw, bool)
@@ -348,7 +349,8 @@ def main():
                          "검토": verdict or "미검토", "이상위치": review_loc.get(ev["image"], ""),
                          "arc_dur_s": ev["arc_dur_s"], "method": ev["method"],
                          "note": "; ".join(n for n, on in (("검토요망(짧은아크)", ev["arc_dur_s"] < AL.SHORT_ARC_S),
-                                                          ("검토요망(흑백모드)", ev.get("bw", False))) if on),
+                                                          ("검토요망(흑백모드)", ev.get("bw", False)),
+                                                          ("검토요망(토치미확인)", ev["method"] != "template")) if on),
                          "녹화기시각": (st_dt + timedelta(seconds=ev["t_s"])).strftime("%Y-%m-%d %H:%M:%S")
                          if st_dt else "", "image": ev["image"]})
         with open(out_dir / "csv" / f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as f:
