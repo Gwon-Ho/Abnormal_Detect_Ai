@@ -14,13 +14,17 @@ auto_label.py는 영상 전체를 매 프레임 디코딩해 1,500시간 분량�
 BC 밖도 같이 밝으면 아크에서 빼고, 흑백 모드가 낀 이벤트는 note에 '검토요망(흑백모드)'로 표시한다.
 
 출력(<--out>, 기본 <영상 폴더>/라벨링):
-  images/<영상 이름>/<영상 이름>_ev0001.jpg   완료 프레임(원본 해상도 전체 화면)
+  images/<영상 이름>/<영상 이름>_ev0001.jpg   완료 프레임(원본 해상도 전체 화면, 사람 검토용)
+  frames/<영상 이름>/ev0001/f00~f19.jpg       완료 프레임부터 POST_FRAMES장(원본 해상도 전체 화면, 학습용).
+                                              구역을 자르지 않고 저장해, 학습 영역을 바꿔도 영상을 다시 읽지 않는다.
   csv/<영상 이름>.csv                         파일별 이벤트(12·eval과 같은 frame_idx·zone 열 포함)
   전체목록.csv                                모든 이벤트(사람 검토용)
   _label_cache.json                           처리 기록(다시 실행하면 새 파일만 처리)
 
 사용법:
-    python scripts/label_cctv.py <영상 폴더> [--workers 14] [--stage SSD폴더 --stage-gb 60]
+    python scripts/label_cctv.py <영상 폴더> [--workers 14] [--stage SSD폴더 --stage-gb 60] [--files 목록.txt]
+      --files: 처리할 영상의 <영상 폴더> 기준 상대 경로 목록(한 줄에 하나). 같은 녹화를 여러 번 내려받아
+               겹치는 파일이 많을 때, 가동 구간을 덮는 파일만 골라 넘긴다.
 """
 import argparse
 import csv
@@ -39,11 +43,15 @@ import numpy as np
 
 import auto_label as AL
 import screen_cctv as S
+from config import POST_FRAMES
 from zone_utils import load_zone_rotated
 
 FPS = 20.0                 # 녹화기 원본(D01 카메라) 프레임률
 WIN_PRE_KF = 1             # 마지막 아크 키프레임보다 이만큼 앞 키프레임부터 디코딩
 WIN_POST_S = 25.0          # 마지막 아크 키프레임 뒤로 이만큼 디코딩(아크 끝 + 완료 탐색 AL.COMPLETION_SEARCH_S를 덮음)
+# 먼저 이만큼만 디코딩하고, 토치 도착을 못 찾았을 때만 WIN_POST_S로 다시 디코딩한다. NAS 실측 아크 끝→토치 도착은
+# 보통 2.2~3.7초라 12초면 대부분 끝난다(아크 끝이 마지막 아크 키프레임 뒤 2.5초 안 + 중간면 판정 9초도 덮음).
+WIN_POST_FIRST_S = 12.0
 SMALL_W, SMALL_H = 640, 480
 VPS = b"\x00\x00\x01\x40\x01"
 PACK = b"\x00\x00\x01\xba"
@@ -51,7 +59,9 @@ CACHE_NAME = "_label_cache.json"
 # 판정 방식이 바뀌면 올린다. 캐시에 다른 버전으로 기록된 파일은 다시 처리한다.
 # 2: 화면 전체 노출 현상(흑백 전환) 거르기 + 흑백 모드 표시
 # 3: 토치 본체만 자른 템플릿 + 흐림 비교(AL.torch_match), 완료 탐색 12→20초
-LABEL_VER = 3
+# 4: 완료 프레임부터 POST_FRAMES장을 frames/에 저장
+# 5: GPU 디코딩(가능하면), 짧은 창 먼저 디코딩
+LABEL_VER = 5
 
 
 PES_VIDEO = b"\x00\x00\x01\xe0"
@@ -143,20 +153,28 @@ def torch_setup():
     return tmpl, [x0, y0, w0, h0]
 
 
-def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
+def decode_window(path, offset, n_frames, torch_cfg, zone_rot, gpu=None):
     """offset(바이트)의 키프레임부터 n_frames를 디코딩해 프레임별 아크%·움직임·토치 매칭·흑백 여부를 돌려준다.
-    한 번의 디코딩으로 축소 화면(640×480)과 토치 탐색 영역(원본 해상도)을 위아래로 붙여 받는다."""
-    ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-threads", "2",
-          "-skip_initial_bytes", str(offset), "-i", str(path), "-frames:v", str(n_frames)]
+    한 번의 디코딩으로 축소 화면(640×480)과 토치 탐색 영역(원본 해상도)을 위아래로 붙여 받는다.
+    gpu(S.gpu_ffmpeg() 경로)를 주면 디코딩과 축소를 GPU에서 하고, 토치 영역만 원본 그대로 내려받는다."""
+    if gpu:
+        ff = [gpu, "-hide_banner", "-loglevel", "error", "-hwaccel", "cuda", "-hwaccel_output_format", "cuda",
+              "-skip_initial_bytes", str(offset), "-i", str(path), "-frames:v", str(n_frames)]
+        small = f"scale_cuda={SMALL_W}:{SMALL_H},hwdownload,format=nv12,format=bgr24"
+        full = "hwdownload,format=nv12,"
+    else:
+        ff = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-threads", "2",
+              "-skip_initial_bytes", str(offset), "-i", str(path), "-frames:v", str(n_frames)]
+        small, full = f"scale={SMALL_W}:{SMALL_H}", ""
     if torch_cfg:
         tmpl, (x0, y0, w0, h0) = torch_cfg
-        vf = (f"[0:v]split=2[a][b];[a]scale={SMALL_W}:{SMALL_H}[s];"
-              f"[b]crop={w0}:{h0}:{x0}:{y0},pad={SMALL_W}:{h0}:0:0[t];[s][t]vstack=inputs=2")
+        vf = (f"[0:v]split=2[a][b];[a]{small}[s];"
+              f"[b]{full}crop={w0}:{h0}:{x0}:{y0},format=bgr24,pad={SMALL_W}:{h0}:0:0[t];[s][t]vstack=inputs=2")
         rows = SMALL_H + h0
         cmd = ff + ["-filter_complex", vf]
     else:
         tmpl, rows = None, SMALL_H
-        cmd = ff + ["-vf", f"scale={SMALL_W}:{SMALL_H}"]
+        cmd = ff + ["-vf", small]
     cmd += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     size = SMALL_W * rows * 3
@@ -180,19 +198,29 @@ def decode_window(path, offset, n_frames, torch_cfg, zone_rot):
     return sm(arc), sm(motion), (sm(torch) if tmpl is not None else None), np.array(bw, bool)
 
 
-def save_frame(path, offset, index, out_jpg):
-    """offset 키프레임부터 index번째 프레임을 원본 해상도 JPG로 저장."""
-    out_jpg.parent.mkdir(parents=True, exist_ok=True)
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-threads", "2",
-           "-skip_initial_bytes", str(offset), "-i", str(path),
-           "-vf", f"select=eq(n\\,{index})", "-frames:v", "1", "-q:v", "2", str(out_jpg)]
+def save_frames(path, offset, index, n, out_dir, gpu=None):
+    """offset 키프레임부터 index번째 프레임부터 n장을 원본 해상도 JPG(f00.jpg~)로 저장하고 저장된 장수를 돌려준다.
+    파일 끝에 걸리면 n보다 적을 수 있다. 프레임 번호가 decode_window와 맞도록 같은 디코더(gpu 여부)를 쓴다."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("f*.jpg"):           # 다시 처리할 때 예전 장이 섞이지 않게
+        old.unlink()
+    if gpu:
+        head, sync = [gpu, "-hide_banner", "-loglevel", "error", "-y", "-hwaccel", "cuda"], ["-vsync", "passthrough"]
+    else:
+        head = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error", "-y", "-threads", "2"]
+        sync = ["-fps_mode", "passthrough"]
+    cmd = head + ["-skip_initial_bytes", str(offset), "-i", str(path),
+                  "-vf", f"select=between(n\\,{index}\\,{index + n - 1})"] + sync + [
+           "-frames:v", str(n), "-q:v", "2", "-start_number", "0", str(out_dir / "f%02d.jpg")]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    return out_jpg.exists()
+    return len(list(out_dir.glob("f*.jpg")))
 
 
-def label_file(path, stem, out_dir, zone_rot, torch_cfg):
-    """한 영상의 절단 완료 이벤트 목록. 각 이벤트의 완료 프레임은 out_dir/images에 저장."""
-    kf, _, skip, kf_pts = S.keyframe_arc(path, zone_rot, raw_pts=True)
+def label_file(path, stem, out_dir, zone_rot, torch_cfg, gpu=None):
+    """한 영상의 절단 완료 이벤트 목록. 각 이벤트의 완료 프레임은 out_dir/images, 학습용 프레임은 out_dir/frames에 저장."""
+    for d in (out_dir / "frames" / stem, out_dir / "images" / stem):   # 다시 처리할 때 예전 이벤트가 남지 않게
+        shutil.rmtree(d, ignore_errors=True)
+    kf, _, skip, kf_pts = S.keyframe_arc(path, zone_rot, raw_pts=True, gpu=gpu)
     raw = keyframe_offsets(path, skip)
     offs = align_offsets(raw, kf_pts)
     n_none = sum(o is None for o in offs)
@@ -213,32 +241,48 @@ def label_file(path, stem, out_dir, zone_rot, torch_cfg):
             ws -= 1
         if offs[ws] is None:
             continue
-        n = int(round((kf[i1][0] - kf[ws][0] + WIN_POST_S) * FPS))
-        arc, motion, torch, bw = decode_window(path, offs[ws], n, torch_cfg, zone_rot)
+        for post in (WIN_POST_FIRST_S, WIN_POST_S):   # 짧은 창으로 먼저 보고, 부족할 때만 긴 창으로 다시 본다
+            n = int(round((kf[i1][0] - kf[ws][0] + post) * FPS))
+            arc, motion, torch, bw = decode_window(path, offs[ws], n, torch_cfg, zone_rot, gpu)
+            if len(arc) == 0:
+                break
+            on = np.nonzero(arc >= AL.ARC_OFF)[0]
+            e = 0
+            if len(on):                           # 아크가 꺼지는 첫 프레임
+                after = np.nonzero(arc[on[0]:] <= AL.ARC_OFF)[0]
+                e = on[0] + (after[0] if len(after) else len(arc) - 1 - on[0])
+            again = np.nonzero(arc[e:] >= AL.ARC_ON)[0]
+            nxt_idx = int(e + again[0]) if len(again) else (
+                int(round((kf[nxt][0] - kf[ws][0]) * FPS)) if nxt is not None else None)
+            t_c, method = AL.find_completion(motion, torch, e, FPS, nxt_idx, AL.DEFAULT_OFFSET)
+            # 긴 창이 필요한 경우: 창이 파일 끝에서 잘리지 않았는데, 창 끝이 (토치를 못 찾은 채) 완료 탐색 범위나
+            # 중간면 판정 범위(다음 아크 9초)를 다 덮지 못했을 때. 다음 절단이 창 안에서 시작하면 거기서 끝이다.
+            cut_by_next = nxt_idx is not None and nxt_idx <= len(arc)
+            short = len(arc) >= n and not cut_by_next and (
+                (method != "template" and len(arc) < e + AL.COMPLETION_SEARCH_S * FPS)
+                or (not len(again) and len(arc) < e + AL.GAP_MERGE_S * FPS))
+            if not short:
+                break
         if len(arc) == 0:
             continue
-        on = np.nonzero(arc >= AL.ARC_OFF)[0]
-        e = 0
-        if len(on):                               # 아크가 꺼지는 첫 프레임
-            after = np.nonzero(arc[on[0]:] <= AL.ARC_OFF)[0]
-            e = on[0] + (after[0] if len(after) else len(arc) - 1 - on[0])
-        again = np.nonzero(arc[e:] >= AL.ARC_ON)[0]
         if len(again) and again[0] / FPS < AL.GAP_MERGE_S:
             merged += 1                           # 정확히 재 보니 다음 아크가 9초 안에 시작 → 중간 면
             continue
-        nxt_idx = int(e + again[0]) if len(again) else (
-            int(round((kf[nxt][0] - kf[ws][0]) * FPS)) if nxt is not None else None)
-        t_c, method = AL.find_completion(motion, torch, e, FPS, nxt_idx, AL.DEFAULT_OFFSET)
         k = min(int(round(t_c * FPS)), len(arc) - 1)
         t_file = kf[ws][0] + k / FPS
         ev_id = len(events) + 1
+        fdir = out_dir / "frames" / stem / f"ev{ev_id:04d}"
+        n_saved = save_frames(path, offs[ws], k, POST_FRAMES, fdir, gpu)
         jpg = out_dir / "images" / stem / f"{stem}_ev{ev_id:04d}.jpg"
-        ok = save_frame(path, offs[ws], k, jpg)
+        if n_saved:                               # 검토용 완료 프레임 = 학습용 첫 장(f00)
+            jpg.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(fdir / "f00.jpg", jpg)
         arc_dur = kf[i1][0] - kf[i0][0] + S.KF_NOMINAL_S
         events.append({"event_id": ev_id, "t_s": round(t_file, 2), "frame_idx": int(round(t_file * FPS)),
                        "arc_dur_s": round(arc_dur, 1), "method": method,
                        "bw": bool(bw[:k + 1].any()),     # 마지막 아크~완료 프레임 사이에 흑백 모드가 끼었는지
-                       "image": str(jpg.relative_to(out_dir)) if ok else ""})
+                       "image": str(jpg.relative_to(out_dir)) if n_saved else "",
+                       "frames": str(fdir.relative_to(out_dir)) if n_saved else "", "n_frames": n_saved})
     return {"events": events, "blocks": len(blocks), "merged": merged, "keyframes": len(kf)}
 
 
@@ -255,6 +299,8 @@ def main():
     ap.add_argument("--workers", type=int, default=14)
     ap.add_argument("--stage", default=None, help="SSD 임시 폴더(원본이 외장 HDD일 때)")
     ap.add_argument("--stage-gb", type=float, default=60.0)
+    ap.add_argument("--files", default=None, help="처리할 영상의 상대 경로 목록 파일(한 줄에 하나)")
+    ap.add_argument("--cpu", action="store_true", help="GPU가 있어도 CPU로 디코딩")
     args = ap.parse_args()
 
     folder = Path(args.folder)
@@ -265,8 +311,17 @@ def main():
 
     zone_rot = load_zone_rotated(AL.TARGET_ZONE)
     torch_cfg = torch_setup()
+    gpu = None if args.cpu else S.gpu_ffmpeg()
+    print(f"디코딩: {'GPU (' + gpu + ')' if gpu else 'CPU'}", flush=True)
 
     files = sorted(p for p in folder.rglob("*.mp4") if p.is_file() and out_dir not in p.parents)
+    if args.files:
+        want = {ln.strip().replace("\\", "/") for ln in Path(args.files).read_text(encoding="utf-8-sig").splitlines()
+                if ln.strip()}
+        files = [p for p in files if p.relative_to(folder).as_posix() in want]
+        missing = want - {p.relative_to(folder).as_posix() for p in files}
+        if missing:
+            print(f"목록에 있지만 폴더에 없는 영상 {len(missing)}개: {sorted(missing)[:5]}", flush=True)
     todo = []
     for p in files:
         key, size = str(p.relative_to(folder)), p.stat().st_size
@@ -286,7 +341,7 @@ def main():
 
     def work(src, key, size):
         try:
-            res = label_file(src, Path(key).stem, out_dir, zone_rot, torch_cfg)
+            res = label_file(src, Path(key).stem, out_dir, zone_rot, torch_cfg, gpu)
             res["size"] = size
             res["ver"] = LABEL_VER
             with lock:
@@ -352,7 +407,7 @@ def main():
                                                           ("검토요망(흑백모드)", ev.get("bw", False)),
                                                           ("검토요망(토치미확인)", ev["method"] != "template")) if on),
                          "녹화기시각": (st_dt + timedelta(seconds=ev["t_s"])).strftime("%Y-%m-%d %H:%M:%S")
-                         if st_dt else "", "image": ev["image"]})
+                         if st_dt else "", "image": ev["image"], "frames": ev.get("frames", "")})
         with open(out_dir / "csv" / f"{stem}.csv", "w", newline="", encoding="utf-8-sig") as f:
             w = csv.DictWriter(f, fieldnames=list(rows[0].keys()) if rows else ["event_id"])
             w.writeheader()

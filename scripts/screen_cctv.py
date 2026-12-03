@@ -23,6 +23,7 @@ _screen_cache.json에 남겨, 다운로드가 이어지는 동안 다시 실행�
 import argparse
 import csv
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -102,25 +103,58 @@ def frame_arc(frame, zone_rot, bc_size=None):
     return arc, bw, g
 
 
-def keyframe_arc(path, zone_rot, raw_pts=False):
+@lru_cache(maxsize=1)
+def gpu_ffmpeg():
+    """NVIDIA GPU 디코딩(NVDEC)을 쓸 수 있는 ffmpeg 경로. 못 쓰면 None.
+    imageio_ffmpeg 내장판에는 CUDA가 없어, CUDA를 지원하는 시스템 ffmpeg가 PATH에 있을 때만 쓴다.
+    환경변수 CCTV_GPU=0이면 끈다. A100 VM 실측(2026-12-03): 키프레임 스캔 8.6배, 구간 디코딩 CPU 부담 약 1/4."""
+    if os.environ.get("CCTV_GPU", "1") == "0":
+        return None
+    exe = shutil.which("ffmpeg")
+    if not exe or not shutil.which("nvidia-smi"):
+        return None
+    try:
+        out = subprocess.run([exe, "-hide_banner", "-hwaccels"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return exe if "cuda" in out.split() else None
+
+
+def _pts_reader(p, pts):
+    """showinfo가 키프레임마다 stderr로 내는 pts를 초로 모은다. pts_time(소수)은 ffmpeg 4.x가 유효숫자 6자리로
+    잘라 10만 초를 넘으면 소수점이 사라지므로(2026-12-03 확인), 정수 pts × time_base로 계산한다."""
+    tb = 1 / 90000                                # MPEG-PS 기본값. showinfo 설정 줄에서 실제 값을 읽는다
+    for line in p.stderr:
+        m = re.search(rb"config in time_base:\s*(\d+)/(\d+)", line)
+        if m:
+            tb = int(m.group(1)) / int(m.group(2))
+            continue
+        m = re.search(rb"\bpts:\s*(-?\d+)", line)
+        if m:
+            pts.append(int(m.group(1)) * tb)
+
+
+def keyframe_arc(path, zone_rot, raw_pts=False, gpu=None):
     """키프레임마다 (영상 내 초, BC 아크 비율 %) 목록과 원본 첫 타임스탬프(pts0), 건너뛴 바이트.
-    raw_pts=True면 원본 pts(초) 목록도 함께 돌려준다(label_cctv의 키프레임 바이트 위치 맞추기용)."""
+    raw_pts=True면 원본 pts(초) 목록도 함께 돌려준다(label_cctv의 키프레임 바이트 위치 맞추기용).
+    gpu: gpu_ffmpeg() 경로를 주면 GPU로 디코딩한다."""
     skip = ps_offset(path)
-    cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "info", "-copyts",
-           "-skip_frame", "nokey"]
+    if gpu:
+        cmd = [gpu, "-hide_banner", "-loglevel", "info", "-copyts", "-skip_frame", "nokey",
+               "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        vf, sync = f"scale_cuda={FRAME_W}:{FRAME_H},hwdownload,format=nv12,showinfo", ["-vsync", "passthrough"]
+    else:
+        cmd = [imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "info", "-copyts",
+               "-skip_frame", "nokey"]
+        vf, sync = f"scale={FRAME_W}:{FRAME_H},showinfo", ["-fps_mode", "passthrough"]
     if skip:
         cmd += ["-skip_initial_bytes", str(skip)]
-    cmd += ["-i", str(path),
-            "-vf", f"scale={FRAME_W}:{FRAME_H},showinfo", "-fps_mode", "passthrough",
-            "-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
+    cmd += ["-i", str(path), "-vf", vf] + sync + ["-f", "rawvideo", "-pix_fmt", "bgr24", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     pts = []
 
-    def read_err():                       # showinfo가 키프레임마다 pts_time을 stderr로 낸다
-        for line in p.stderr:
-            m = re.search(rb"pts_time:\s*([\d.]+)", line)
-            if m:
-                pts.append(float(m.group(1)))
+    def read_err():
+        _pts_reader(p, pts)
     th = threading.Thread(target=read_err, daemon=True)
     th.start()
 
